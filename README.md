@@ -1,65 +1,131 @@
-# ASTRA 6.3 Gift Scan: a price engine in your camera
+# ASTRA 6.3 Gift Scan: how the price terminal works
 
-Five days before Christmas, walk through Best Buy and Walmart with the camera on. Every gift you point at gets checked against six retailers in real time, and ASTRA 6.3 tells you whether to buy it here or walk away.
+You walk through a store with the camera on. You point it at a box, and a second later the terminal tells you what this exact item costs in six other stores, whether it's cheaper anywhere, whether it arrives before Christmas, and whether to buy it here or walk away.
 
-This run: **4 gifts, $1,515.99 at the shelf, $1,115.98 with Astra, $400 saved in one walk.**
+This is how a terminal like that works inside.
 
-## How it works
+```
+ camera frame
+     │
+     ▼
+ ┌──────────────┐   ┌───────────────┐   ┌──────────────────────────────┐
+ │ 1. SEE       │──▶│ 2. IDENTIFY   │──▶│ 3. ASK ALL STORES AT ONCE    │
+ │ find the box │   │ exact model   │   │ Best Buy · Walmart · Amazon  │
+ │ read the tag │   │ → UPC / GTIN  │   │ Target · Costco · eBay       │
+ └──────────────┘   └───────────────┘   └──────────────┬───────────────┘
+                                                       ▼
+ ┌──────────────┐   ┌───────────────┐   ┌──────────────────────────────┐
+ │ 6. VERDICT   │◀──│ 5. SCORE      │◀──│ 4. CLEAN UP THE OFFERS       │
+ │ buy / walk   │   │ vs best price │   │ coupons · shipping date      │
+ │ away         │   │ vs 90-day low │   │ new vs refurb · seller       │
+ └──────────────┘   └───────────────┘   └──────────────────────────────┘
+```
 
-The engine runs the same six steps for every item.
+## 1. See: find the product in the frame
 
-### 1. Lock the item
+The camera sends frames to a vision model several times per second. It does three jobs:
 
-The camera frame goes to a vision model that does three things at once:
+- **Detects** product boxes and shelf tags and tracks the one in the centre of the frame while your hand moves (the brackets in the video).
+- **Reads text** on the box and the shelf tag (OCR): brand, model, storage size, colour, the printed shelf price.
+- **Reads the barcode** if one is visible. A barcode is the best case: it is the product's exact ID, no guessing.
 
-- **Detect** the product box on the shelf and track it while the camera moves (the cyan brackets in the video).
-- **Read** the box and the shelf tag: brand, model name, capacity, the printed shelf price.
-- **Match** that to one exact product (SKU, UPC). A confidence score is shown as `ITEM LOCKED 99%`. Below a threshold the engine asks for a closer look instead of guessing.
+## 2. Identify: turn "a box" into one exact product
 
-Exact matching matters: "PS5 Pro 2TB digital" and "PS5 Pro bundle" are different products with different prices.
+Stores don't search by "PlayStation". They search by an ID. The engine turns what it saw into one:
 
-### 2. Query every retailer at once
+- **UPC / GTIN:** the number under the barcode. It is the same in every store, so it is the key that links Best Buy's product to Walmart's, Amazon's and eBay's.
+- **No barcode in view?** The text from the box ("PS5 Pro", "2TB", "Digital") is matched against a product catalogue to find the UPC. The match gets a confidence score, shown as `ITEM LOCKED 99%`. Below about 90% the terminal asks you to move closer instead of guessing.
 
-The matched SKU is sent in parallel to the retailers' product pages and APIs: Best Buy, Walmart, Amazon, Target, Costco, eBay, the brand's own store. Each answer comes back with:
+This step is what stops the classic mistake: the PS5 Pro, the PS5 Pro bundle and the PS5 Slim are three products with three prices. Comparing them would be a lie.
 
-- price;
-- stock status (in stock, sold out, ships on a date);
-- seller type (sold by the retailer, third-party marketplace seller);
-- condition (new, certified refurbished, used).
+## 3. Ask all stores at the same time
 
-These are the `GET …  200  $899.99` lines in the terminal.
+With the UPC in hand, the engine sends one request to every store **in parallel**, not one after another. That's why the whole check takes about a second instead of a minute.
 
-### 3. Normalize the offers
+Each store is reached through an **adapter**, a small module that knows how to talk to that one store:
 
-Raw prices are not comparable until they are cleaned:
+| Store | How the adapter gets the price |
+|---|---|
+| Best Buy | official developer API, search by UPC |
+| Walmart | affiliate API, lookup by UPC |
+| Amazon | product advertising API, lookup by UPC/ASIN |
+| eBay | Browse API, search by GTIN |
+| Target | no public API, reads the public product page |
+| Costco | no public API, reads the public product page, members-only price flagged |
 
-- **Coupons and cashback** are applied where they're valid (`coupon −$25 applied`).
-- **Membership prices** (Costco, Target Circle) are flagged.
-- **Delivery cutoff:** any offer that can't arrive before Dec 25 is pushed down the list (`arrives Jan 6 · too late`).
-- **Condition and seller** are labelled, so a refurbished console or a marketplace reseller is never presented as the same thing as new from the store.
+Every adapter returns the same shape of answer, so the rest of the engine doesn't care where it came from:
 
-### 4. Price history
+```
+store      Amazon
+price      729.00
+in_stock   yes
+seller     Amazon (not a third-party reseller)
+condition  new
+arrives    Dec 23
+link       …
+```
 
-Ninety days of prices for the in-store retailer are pulled to answer one question: is today's shelf price normal, high, or a real discount? The low of the window is marked on the chart (`low $749`).
+These are the lines that run in the terminal: `GET amazon.com/…  200  41 ms  $729.00`.
 
-### 5. Deal score
+Practical details that make this work in real life:
 
-The shelf price gets a score from 0 to 100:
+- **Timeout per store** (about 1.5 s). If one store is slow, the answer comes without it instead of everyone waiting.
+- **Cache.** If the same item was checked a few minutes ago, the saved answer is reused. Stores limit how often you can ask.
+- **Your ZIP code** is sent along, because stock and delivery dates depend on where you are.
 
-- how far it is above the best price you can actually get before Christmas;
-- how far it is above the 90-day low.
+## 4. Clean up the offers
 
-Red under 40, yellow 40–60, green above 60. Every item in this run scored red (18–27): the shelf was the worst place to buy all four gifts.
+Raw prices can't be compared as they are. Before comparing, each offer is adjusted:
 
-### 6. Verdict
+- **Coupons and clip-on discounts** are applied if they work for this item (`coupon −$25 applied`).
+- **Member prices** (Costco, Target Circle, Prime deals) are marked, so you see that you need a membership.
+- **Shipping and tax** are added for your ZIP code.
+- **Delivery date.** It's a gift: anything that can't arrive before Dec 25 is pushed down with `too late`, however cheap it is.
+- **Condition and seller.** Refurbished, open-box and third-party resellers are labelled and never shown as the same thing as new from the store itself.
 
-One line per item:
+What's left is one fair number per store: "what it really costs to have this in your hands before Christmas".
 
-- **BUY HERE:** the shelf price is within a few dollars of the best deliverable price.
-- **BUY AT \<store\>:** a cheaper offer arrives in time.
-- **SKIP THE AISLE:** the shelf price is far above what you can get.
+## 5. Score the deal
 
-The overpay is shown on the camera side (`OVERPAY +$170.99`) and added to the running total.
+Two questions decide the score:
+
+**Is it cheaper somewhere else right now?**
+`overpay = shelf price − best fair price`
+
+**Is today's price normal for this item?**
+The engine keeps a price history for every UPC it has seen (one price per store per day). It compares the shelf price with the last 90 days: the low, the average, how often it went on sale. This is the chart in the terminal with `low $749`.
+
+Both go into a **deal score from 0 to 100**:
+
+- 0–40, red: you're overpaying a lot, compared to other stores or to this item's own history;
+- 40–60, yellow: okay, not great;
+- 60–100, green: good price, close to the best you can get.
+
+## 6. Verdict
+
+One line, so you don't have to read the table:
+
+- **BUY HERE:** the shelf price is within a few dollars of the best one.
+- **BUY AT \<store\>:** another store is clearly cheaper and still delivers before Christmas.
+- **SKIP THE AISLE:** the shelf price is far too high and there's a much better deal.
+
+The overpay goes into the running total at the top: `SAVED SO FAR`.
+
+## The whole loop in a few lines
+
+```python
+frame  = camera.read()
+item   = vision.lock(frame)                   # box + text + barcode
+upc    = catalog.resolve(item)                # exact product ID
+
+offers = await gather(*[a.lookup(upc, zip) for a in adapters], timeout=1.5)
+offers = [normalize(o, coupons, zip, deadline="Dec 25") for o in offers]
+
+best   = min(o for o in offers if o.arrives_in_time and o.condition == "new")
+hist   = history.last_90_days(upc)
+score  = deal_score(item.shelf_price, best.total, hist)
+print(verdict(item.shelf_price, best, score))
+```
 
 ## This run
 
@@ -71,64 +137,11 @@ The overpay is shown on the camera side (`OVERPAY +$170.99`) and added to the ru
 | 4K GPS drone | Nephew | $79.00 | $34.99 | Amazon | $44.01 |
 | **Total** | | **$1,515.99** | **$1,115.98** | | **$400.01** |
 
-## What's in the video
+## Files
 
-16:9 split screen, 23 s.
-
-- **Left, camera:** the store footage, graded brighter, with the locked item lit like a spotlight, neon brackets, an `ITEM LOCKED` tag, a scan line sweeping the box, a price tag that strikes the shelf price and shows the best one, a pulsing red `OVERPAY` banner and a short glitch on every new item.
-- **Right, terminal:** `ASTRA 6.3 · PRICE ENGINE · GIFT MODE` with a live request counter and latency.
-  - boot sequence (retailer adapters, price history, coupon database, shipping cutoffs, vision model);
-  - `TARGET IDENTIFIED` with the gift recipient and match score;
-  - `LIVE QUERIES` typed out one retailer at a time;
-  - `COMPARE` bars, best in green, the store you're standing in in red;
-  - `90-DAY PRICE` chart and the deal-score gauge;
-  - `VERDICT`, the running `SAVED SO FAR` counter and a ticker with prices of other popular gifts.
-- **Intro:** `🎄 5 DAYS TO CHRISTMAS 🎁 · I let Astra 6.3 price-check every gift for my family`.
-- **Finale:** the gift table on a blurred store background and `SAVED $400 IN ONE WALK THROUGH THE STORE`.
-
-## How the video was made
-
-[`render.py`](render.py) builds every frame:
-
-1. The two vertical store clips are cut into five pieces (intro, then one per gift) and scaled to the left panel.
-2. Each frame is colour-graded and the locked item is spotlighted. Bracket positions are keyframed so they follow the box as the camera moves.
-3. The overlay is drawn with cairo, then a neon glow is added from its bright pixels, plus scan lines on the terminal and a glitch on item changes.
-4. Frames are piped to ffmpeg. [`build.sh`](build.sh) can lay a track under it with its first big hit on 3.4 s.
-
-Emoji come from Noto Color Emoji ([`assets/`](assets)).
-
-## Run it
-
-```bash
-pip install -r requirements.txt     # also needs ffmpeg, DejaVu Sans Mono and Inter fonts
-./build.sh walmart_electronics.mp4 bestbuy_ps5.mp4                 # no music
-./build.sh walmart_electronics.mp4 bestbuy_ps5.mp4 beat.m4a 39.93  # with a track
-```
-
-Test stills: `WALMART_CLIP=… BESTBUY_CLIP=… python3 render.py stills 2.0 6.2 21.8`.
-
-The store footage is not included in this repo. It comes from TikTok creators @newdealsforu (Walmart electronics) and @retrovideogamepickups (Best Buy PS5 Pro).
-
-## Prompts we used
-
-1. **The format**
-   > Look at this flea-market post: the guy walks around and instantly sees prices on watches. Same thing, but in Walmart for Christmas gifts.
-
-2. **The footage**
-   > Here's a video about the PlayStation and one about the TVs. Cut out the inserts, make it short: cameras, drones, PlayStation, TVs.
-
-3. **The terminal**
-   > Make it wider: products on the left, a terminal on the right with a running ticker that analyses different links, so you can see whether it's cheaper here or not.
-
-4. **Make it pop**
-   > Brighter, more highlight on the products, more features in the console.
-
-5. **Bigger savings**
-   > Make the savings much bigger, around $400.
-
-6. **Write it up**
-   > Put everything on GitHub: how it works, the principle.
+- `render.py`, `build.sh`: the code that draws the video.
+- `POST.md`: the post.
 
 ---
 
-<sub>For entertainment. The demo is staged: "ASTRA 6.3" is a presentation of the idea, the retailer queries, prices, coupons, price history and deal scores shown in the video were written for the demo and are deliberately lower than real prices, and no live price checks were run. Product names and retailer names are used only to illustrate the concept. Store footage belongs to its creators. Not shopping or financial advice.</sub>
+<sub>For entertainment. The demo is staged: "ASTRA 6.3" is a presentation of the idea. The retailer queries, prices, coupons, price history and deal scores shown in the video were written for the demo and are deliberately lower than real prices; no live price checks were run. Product and retailer names are used only to illustrate the concept. Store footage belongs to its creators. Not shopping or financial advice.</sub>
